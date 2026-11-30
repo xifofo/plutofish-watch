@@ -132,8 +132,15 @@ test('临时文件、隐藏目录及越界符号链接不被上传，集号不�
 
 test('编号 Part 文件可手动选择并在稳定后入队，临时文件仍跳过', async () => {
   const f = await fixture()
-  const names = ['Show.S01E01.part.1.1080p.mkv', 'Show.S01E02.Part.02.mp4', 'Show.S01E03.part1.mkv', 'Show.S01E04.part-1.mkv', 'Show.S01E05.part 1.mkv']
-  const temporary = ['Show.part.mkv', 'Show.part.tmp.mp4', 'Show.part.1.tmp.mkv', 'Show.part.1.mkv.part', 'Show.part.1.crdownload.mp4', '.Show.part.1.mkv']
+  const names = [
+    'Show.S01E01.part.1.1080p.mkv', 'Show.S01E02.Part.02.mp4', 'Show.S01E03.part1.mkv',
+    'Show.S01E04.part-1.mkv', 'Show.S01E05.part 1.mkv', 'Show.S01E06.Part.Two.1080p.mkv',
+    'Show.S01E07.PART.ONE.mp4',
+  ]
+  const temporary = [
+    'Show.part.mkv', 'Show.part.tmp.mp4', 'Show.part.1.tmp.mkv', 'Show.part.1.mkv.part',
+    'Show.part.1.crdownload.mp4', '.Show.part.1.mkv', 'Show.Part.Two.part.mkv', 'Show.Part.Twosome.mkv',
+  ]
   for (const name of [...names, ...temporary]) {
     await writeFile(join(f.rootPath, name), name)
     expect(isVideoFile(name)).toBe(names.includes(name))

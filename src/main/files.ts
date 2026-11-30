@@ -46,9 +46,13 @@ export async function safeFile(root: string, path: string): Promise<Signature> {
 }
 
 export const videoExtensions = ['mp4', 'mkv', 'm4v', 'mov', 'avi', 'ts', 'm2ts', 'webm']
-// .part.1 等编号属于片名；无编号的 .part 和其他临时标记仍跳过。
-export const isVideoFile = (path: string) => videoExtensions.includes(extname(path).slice(1).toLowerCase())
-  && !basename(path).startsWith('.') && !/\.(?:part(?!\.\d+(?=[. _-]|$))|tmp|temp|download|crdownload)(?:\.|$)/i.test(basename(path))
+// .part.1、.Part.Two 等分部编号属于片名；单独的 .part 仍是临时标记。
+const temporaryPart = /\.part(?:\.(?!(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)(?=[. _-]|$))|$)/i
+export function isVideoFile(path: string): boolean {
+  const name = basename(path)
+  return videoExtensions.includes(extname(name).slice(1).toLowerCase()) && !name.startsWith('.')
+    && !temporaryPart.test(name) && !/\.(?:tmp|temp|download|crdownload)(?:\.|$)/i.test(name)
+}
 
 /** 文件选择固定为同一目录中的普通视频；规范化父目录，不跟随文件链接。 */
 export async function selectedVideoFiles(input: string[]): Promise<{ path: string; files: string[] }> {
