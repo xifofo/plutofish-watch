@@ -22,6 +22,8 @@ import { PublicationRetention, type RetentionOptions } from './publication-reten
 import { localFileInUse, useLocalFile } from '../../lib/local-file-use.ts'
 import { probeFinishedMedia } from '../../lib/gvs-record.ts'
 import { UploadHeartbeat } from './upload-heartbeat.ts'
+import { releaseChoices } from './release-selection.ts'
+import { sequelEpisode } from './sequel-guard.ts'
 
 const eligible = (draft: PublicationDraft) => !publicationMissing(draft).length
 const safeError = (error: unknown) => publicationFailure(error, '发布任务').message
@@ -478,8 +480,10 @@ export class PublicationWorker {
       signal.throwIfAborted()
       const version = publicationVersion(draft)
       this.phase(state, 'reporting')
+      const existingReleaseId = await this.reportRelease(draft, version.name, signal)
       await this.connection.request(draft.binding, 'files/report', {
-        releaseTarget: { releaseKey: draft.releaseKey, existingReleaseId: draft.existingReleaseId, workTarget: draft.workTarget, seasonNumber: draft.seasonNumber, ...version, autoPublish: true },
+        releaseTarget: { releaseKey: draft.releaseKey, existingReleaseId, workTarget: draft.workTarget, seasonNumber: draft.seasonNumber, ...version,
+          ...(draft.forceNew && !draft.existingReleaseId ? { forceNew: true } : {}), autoPublish: true },
         episodeNumber: draft.episodeNumber, episodeTitle: draft.episodeTitle, fileKey: draft.fileKey, name: basename(draft.output), kind: draft.kind,
         sizeBytes: file.size, downloadedBytes: file.size, uploadedBytes: file.size, status: 'ready', sha1: file.sha1, deduplicate: true,
         provider: '115', sourceAccount: draft.binding.sourceAccount!.alias, resource: cp.resource, attempt: 1, sequence: 1,
@@ -521,6 +525,44 @@ export class PublicationWorker {
     await preparing
     const state = this.states.get(key)
     if (state) this.publish(state)
+  }
+
+  /**
+   * 续集上报前按成品版本名再核对一次：入队时没带上版本选择（TUI、补选分类、改集号等入口）而成品唯一命中已有版本时，
+   * 直接归入该版本。显式选择或确认新建的不改；查询失败不阻塞登记，服务端仍有规格指纹归组与续集闸门兜底。
+   */
+  private async reportRelease(draft: PublicationDraft, name: string, signal: AbortSignal): Promise<string | undefined> {
+    if (draft.existingReleaseId || draft.forceNew || !sequelEpisode(draft.workTarget.mediaType, draft.episodeNumber)) return draft.existingReleaseId
+    try {
+      const choices = await releaseChoices(this.connection, [draft], name)
+      return choices.match === 'specs' ? choices.matchedId : undefined
+    } catch {
+      signal.throwIfAborted()
+      return undefined
+    }
+  }
+
+  /**
+   * 登记被拦下（续集防拆版、同规格歧义、同名版本已下架）的任务改投已有版本或确认新建。
+   * 网盘文件、上传回执与发布标识不变，恢复后只重新登记；只接受已失败（重启后为暂停）且未在处理的任务。
+   */
+  retarget(key: string, target: { existingReleaseId: string } | { forceNew: true }): void {
+    if (this.closed) throw new Error('发布器正在关闭，请重新打开后操作')
+    this.load()
+    const state = this.states.get(key)
+    if (!state || !['failed', 'paused'].includes(state.snapshot.stage) || this.running.has(key) || this.preparing?.key === key) {
+      throw new Error('只有登记失败的任务可以更改目标版本')
+    }
+    const draft: PublicationDraft = { ...state.draft }
+    delete draft.existingReleaseId
+    delete draft.forceNew
+    if ('existingReleaseId' in target) {
+      if (!/^[a-f0-9]{32}$/.test(target.existingReleaseId)) throw new Error('所选版本标识无效')
+      draft.existingReleaseId = target.existingReleaseId
+    } else draft.forceNew = true
+    state.draft = draft
+    this.store.save(state)
+    this.publish(state)
   }
 
   /** 尚未申请上传的成品可重新关联；已有上传断点保持原文件身份和名称。 */

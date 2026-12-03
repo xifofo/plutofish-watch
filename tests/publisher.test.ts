@@ -16,6 +16,7 @@ import { findProbe, probeFile, readTracks } from '../src/main/probe'
 import type { WatchRoot, WatchJob } from '../src/shared/model'
 import { DirectoryWatcher } from '../src/main/watcher'
 import { applyWatchEdit } from '../src/main/watch-edit'
+import { automaticReleaseKey } from '../src/main/bindings'
 
 const disposers: Array<() => Promise<unknown>> = []
 afterEach(async () => { for (const dispose of disposers.splice(0).reverse()) await dispose() })
@@ -925,6 +926,14 @@ test('自动上报保留完整制作组，同组续集复用，不同组和无�
       signature: await safeFile(f.root.path, path) }
     if (index === 0) f.store.data.jobs = []
     f.store.data.jobs.push(job); jobs.push(job)
+    if (index === 2) {
+      // 与无制作组的旧版本同画质：续集护栏先请运营确认，确认新建后才独立建版。
+      await until(f.publisher, () => job.status === 'review')
+      expect(job.versionReview?.recommendedId).toBe('a'.repeat(32))
+      const draft = job.versionReview!.suggestedVersion!
+      job.release = { name: draft.name, key: automaticReleaseKey(f.root, draft), version: draft, measuredConfirmed: true }
+      delete job.versionReview; job.status = 'queued'
+    }
     await until(f.publisher, () => job.status === 'completed')
     const report = f.calls.filter(c => c.path === 'files/report').at(-1)!.body
     expect(report.releaseTarget.name).toBe(`S01.720p.WEB.WEB-DL.SDR.AVC-${group}`)
@@ -935,6 +944,7 @@ test('自动上报保留完整制作组，同组续集复用，不同组和无�
   expect(jobs[0].release?.key).toBe(jobs[1].release?.key)
   expect(jobs[2].release?.id).not.toBe(jobs[0].release?.id)
   expect(jobs[2].release?.key).not.toBe(jobs[0].release?.key)
+  expect(f.calls.filter(c => c.path === 'files/report').at(-1)!.body.releaseTarget.forceNew).toBe(true)
   expect(new WatchStore(f.store.path).data.jobs[2].release).toEqual(jobs[2].release)
 })
 
@@ -1620,4 +1630,151 @@ test('升级前完成的任务启动后按原文件补探测补报；原文件�
   again.start()
   await until(again, () => changed.job.media?.state === 'skipped')
   expect(changed.calls.filter(c => c.path === 'files/media')).toHaveLength(before)
+})
+
+/** 生成多条都不是默认轨的音轨；codecs 为 [编码器, 声道数]，复现「多音轨无唯一默认轨」。 */
+function multiAudioVideo(file: string, codecs: Array<[string, number]>) {
+  const args = ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=green:s=1280x720:d=0.1']
+  for (const _ of codecs) args.push('-f', 'lavfi', '-i', 'sine=frequency=440:duration=0.1')
+  args.push('-map', '0:v', ...codecs.flatMap((_, i) => ['-map', `${i + 1}:a`]), '-c:v', 'libx264', '-preset', 'ultrafast')
+  codecs.forEach(([codec, channels], i) => args.push(`-c:a:${i}`, codec, `-ac:a:${i}`, String(channels), `-disposition:a:${i}`, '0'))
+  args.push('-y', file)
+  expect(spawnSync(Bun.which('ffmpeg')!, args).status).toBe(0)
+}
+
+async function useFile(f: Awaited<ReturnType<typeof setup>>, name: string, codecs: Array<[string, number]>) {
+  const file = join(f.root.path, name)
+  await rename(f.file, file); multiAudioVideo(file, codecs)
+  f.job.path = file; f.job.relativePath = name; f.job.signature = await safeFile(f.root.path, file)
+}
+
+test('多音轨与来源缺失同屏确认，一次指定主音轨和来源后按所选音轨新建并上传', async () => {
+  const f = await setup({ releases: () => releasePage([]) })
+  f.root.versionMode = 'auto'; f.root.releaseId = ''; delete f.root.sourcePreset
+  await useFile(f, 'Show.S01E01.720p.WEB-DL.AVC.mkv', [['aac', 2], ['ac3', 6]])
+  await until(f.publisher, () => f.job.status === 'review')
+  const review = f.job.versionReview!
+  expect(review.reason).toContain('请选择主音轨')
+  expect(review.audioChoices?.map(choice => choice.index)).toEqual([0, 1])
+  expect(review.audioChoices?.[1]?.label).toContain('AC3 5.1')
+  expect(review.sourceRequired).toBe(true)
+  expect(review.detected).toContain('多音轨（#1 AAC 2.0 / #2 AC3 5.1）')
+  expect(f.calls.some(c => c.path === 'files/report')).toBe(false)
+  // 模拟服务层 selectAudio 同时带来源的确认结果。
+  f.job.audioTrackOverride = 1; f.job.sourceOverride = { platform: 'WEB', type: 'WEB-DL' }
+  delete f.job.versionReview; f.job.status = 'queued'
+  await until(f.publisher, () => f.job.status === 'completed')
+  expect(f.calls.find(c => c.path === 'files/report')!.body.releaseTarget.name).toContain('.AC3.5.1')
+})
+
+test('同规格多音轨自动归一；升级前「媒体规格不完整」的任务启动后重新检测直接上传', async () => {
+  const f = await setup({ releases: () => releasePage([]) })
+  f.root.versionMode = 'auto'; f.root.releaseId = ''
+  await useFile(f, 'Show.S01E01.720p.WEB-DL.AVC.mkv', [['aac', 2], ['aac', 2]])
+  f.job.status = 'review'; f.job.error = '媒体规格不完整，请选择版本'
+  f.job.versionReview = { reason: '媒体规格不完整，请选择版本', detected: '', choices: [] }
+  f.store.save(); await f.publisher.close()
+  const store = new WatchStore(f.store.path)
+  const publisher = new WatchPublisher(store, f.connection, f.temp, () => {}, e => { throw e })
+  f.connection.validateFile = validateWatchedFile(store)
+  disposers.push(() => publisher.close()); publisher.start()
+  const job = store.data.jobs[0]
+  expect(job.status).toBe('queued')
+  expect(job.versionReview).toBeUndefined()
+  await until(publisher, () => job.status === 'completed')
+  expect(f.calls.find(c => c.path === 'files/report')!.body.releaseTarget.name).toContain('.AAC.2.0')
+})
+
+test('文件名与实测不符时提供按实测新建，确认后不再比对文件名直接登记该版本', async () => {
+  const f = await setup({ releases: () => releasePage([]) })
+  f.root.versionMode = 'auto'; f.root.releaseId = ''
+  await useFile(f, 'Show.S01E01.720p.WEB-DL.AVC.DDP2.0.mkv', [['aac', 2]])
+  await until(f.publisher, () => f.job.status === 'review')
+  const draft = f.job.versionReview?.suggestedVersion
+  expect(f.job.versionReview?.reason).toContain('实际媒体')
+  expect(draft?.name).toBe('S01.720p.WEB.WEB-DL.SDR.AVC.AAC.2.0')
+  // 模拟服务层 createVersion 的结果。
+  f.job.release = { name: draft!.name, key: automaticReleaseKey(f.root, draft!), version: draft!, measuredConfirmed: true }
+  delete f.job.versionReview; f.job.status = 'queued'
+  await until(f.publisher, () => f.job.status === 'completed')
+  expect(f.calls.find(c => c.path === 'files/report')!.body.releaseTarget.name).toBe(draft!.name)
+})
+
+test('作品下已有同规格版本时不提供按实测新建，避免另拆版本', async () => {
+  const existing = { id: 'e'.repeat(32), name: 'S01.720p.WEB.WEB-DL.SDR.AVC.AAC.2.0', resolution: '720p', dynamicRange: 'SDR', status: 'published' }
+  const f = await setup({ releases: () => releasePage([existing, { ...existing, id: 'f'.repeat(32) }]) })
+  f.root.versionMode = 'auto'; f.root.releaseId = ''
+  await useFile(f, 'Show.S01E01.720p.WEB-DL.AVC.DDP2.0.mkv', [['aac', 2]])
+  await until(f.publisher, () => f.job.status === 'review')
+  expect(f.job.versionReview?.suggestedVersion).toBeUndefined()
+  expect(f.job.versionReview?.choices.length).toBe(2)
+})
+
+async function nextEpisode(f: Awaited<ReturnType<typeof setup>>, episode: number) {
+  const name = `Show.S01E${episode}.720p.WEB-DL.AVC.AAC2.0.mkv`, path = join(f.root.path, name)
+  multiAudioVideo(path, [['aac', 2]])
+  const job: WatchJob = { ...f.job, id: `ep-${episode}`, path, relativePath: name, episodeNumber: episode, status: 'queued', error: '',
+    fileKey: undefined, sha1: undefined, release: undefined, targetKey: undefined, versionReview: undefined, signature: await safeFile(f.root.path, path) }
+  f.store.data.jobs.push(job)
+  return job
+}
+
+test('续集未命中已有版本时不静默新建：推荐最接近版本，归入后同规格后续集自动沿用', async () => {
+  const existing = { id: 'e'.repeat(32), name: 'S01.720p.WEB.WEB-DL.SDR.60fps.AVC.AAC.2.0', resolution: '720p', dynamicRange: 'SDR', status: 'published', latestEpisode: 12 }
+  const f = await setup({ releases: () => releasePage([existing]) })
+  f.root.versionMode = 'auto'; f.root.releaseId = ''
+  await useFile(f, 'Show.S01E13.720p.WEB-DL.AVC.AAC2.0.mkv', [['aac', 2]])
+  f.job.episodeNumber = 13
+  await until(f.publisher, () => f.job.status === 'review')
+  const review = f.job.versionReview!
+  expect(review.reason).toContain('第 13 集未匹配到已有版本')
+  expect(review.reason).toContain('更新至第 12 集')
+  expect(review.recommendedId).toBe(existing.id)
+  expect(review.followKey).toBeTruthy()
+  expect(review.suggestedVersion?.name).toBe('S01.720p.WEB.WEB-DL.SDR.AVC.AAC.2.0')
+  expect(f.calls.some(c => c.path === 'files/report')).toBe(false)
+  // 模拟服务层 selectVersion：归入推荐版本并绑定自动发布标识。
+  f.job.release = { id: existing.id, name: existing.name, version: { name: existing.name, resolution: '720p', dynamicRange: 'SDR' }, key: review.followKey }
+  delete f.job.versionReview; f.job.status = 'queued'
+  await until(f.publisher, () => f.job.status === 'completed')
+  const first = f.calls.filter(c => c.path === 'files/report').at(-1)!.body.releaseTarget
+  expect(first).toMatchObject({ existingReleaseId: existing.id, releaseKey: review.followKey })
+  expect(first.forceNew).toBeUndefined()
+  // 第 14 集同规格：按绑定直接归入，不再询问。
+  const next = await nextEpisode(f, 14)
+  await until(f.publisher, () => next.status === 'completed')
+  expect(next.release?.id).toBe(existing.id)
+  expect(f.calls.filter(c => c.path === 'files/report').at(-1)!.body.releaseTarget.existingReleaseId).toBe(existing.id)
+  expect(f.createdReleases.size).toBe(0)
+})
+
+test('登记被服务端续集闸门拦下后回到选版，确认新建只重试登记并带 forceNew', async () => {
+  let guarded = 0
+  const f = await setup({ releases: () => releasePage([]), reply: (path, body) => path === 'files/report' && !body.releaseTarget?.forceNew && !guarded++
+    ? { status: 409, body: { error: { code: 'PUBLISHER_SEQUEL_SPLIT_GUARD', message: '服务端消息不进入界面' } } } : undefined })
+  f.root.versionMode = 'auto'; f.root.releaseId = ''
+  await useFile(f, 'Show.S01E13.720p.WEB-DL.AVC.AAC2.0.mkv', [['aac', 2]])
+  f.job.episodeNumber = 13
+  await until(f.publisher, () => f.job.status === 'review' && !!f.job.versionReview?.loaded)
+  expect(f.job.versionReview).toMatchObject({ reportGuard: true, choices: [] })
+  expect(f.job.versionReview!.reason).toContain('同季已有相近版本')
+  expect(f.job.versionReview!.reason).not.toContain('服务端消息')
+  expect(f.job.versionReview!.suggestedVersion?.name).toBe('S01.720p.WEB.WEB-DL.SDR.AVC.AAC.2.0')
+  // 重启后仍停在待确认版本，不自动重新登记。
+  f.publisher.start(); await f.publisher.close()
+  const reports = f.calls.filter(c => c.path === 'files/report').length
+  const publisher = new WatchPublisher(f.store, f.connection, f.temp, () => {}, e => { throw e })
+  disposers.push(() => publisher.close())
+  publisher.start()
+  for (let i = 0; i < 5; i++) await publisher.tick()
+  expect(f.job.status).toBe('review')
+  expect(f.calls.filter(c => c.path === 'files/report').length).toBe(reports)
+  // 模拟服务层 createVersion。
+  publisher.retarget(f.job, { forceNew: true })
+  await until(publisher, () => f.job.status === 'completed')
+  const report = f.calls.filter(c => c.path === 'files/report').at(-1)!.body.releaseTarget
+  expect(report.forceNew).toBe(true)
+  expect(report.existingReleaseId).toBeUndefined()
+  // 网盘文件沿用原上传回执，只重新登记。
+  expect(f.calls.filter(c => c.path === 'uploads/prepare' && c.body.action === 'start')).toHaveLength(1)
 })

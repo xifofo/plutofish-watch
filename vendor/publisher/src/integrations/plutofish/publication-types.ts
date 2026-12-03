@@ -35,6 +35,8 @@ export type PublicationDraft = {
   releaseKey: string
   /** 显式选择的版本随任务持久化，重启和重试不重新匹配。 */
   existingReleaseId?: string
+  /** 用户明确选择「新建独立版本」；登记时告知服务端跳过续集防拆版检查，规格一致的已有版本仍会复用。 */
+  forceNew?: boolean
   /** 本地成品确认的新版本规格；随发布任务保存，重试不重新从文件名推断。 */
   version?: { name: string; resolution: string; dynamicRange: string }
   fileKey: string

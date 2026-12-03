@@ -9,7 +9,7 @@ import type { PublicationDraft } from '../../vendor/publisher/src/integrations/p
 import type { Release, Snapshot, WatchInput, WatchRoot, WatchAPI, OneTimeBatch } from '../shared/model'
 import { validateRetention } from '../shared/retention'
 import { watchPaths } from '../shared/watch-paths'
-import { bindingFor, stableKey, validateInput, validateWork, validateSource } from './bindings'
+import { automaticReleaseKey, bindingFor, stableKey, validateInput, validateWork, validateSource } from './bindings'
 import { canonicalRoot, episodeFromName, safeWatchFile, sameSignature, within, requiredWatchPath, selectedVideoFiles } from './files'
 import { atomicJSON, WatchStore } from './store'
 import { DirectoryWatcher } from './watcher'
@@ -328,6 +328,17 @@ export class WatchService {
       if (current) releaseOneTimeFile(current, job.path)
       this.store.save()
       await this.publisher.stopJob(job, 'cancel')
+    } else if (job.versionReview?.reportGuard && job.fileKey && job.status === 'review'
+      && ['createVersion', 'selectVersion', 'refreshVersion'].includes(input.action)) {
+      // 登记被续集闸门拦下：文件已上传，只改投版本后重试登记，不重新上传。
+      if (!root || job.changed) throw new Error('任务已变化，请重新扫描')
+      if (input.action === 'refreshVersion') job.versionReview = { ...job.versionReview, choices: [], loaded: false }
+      else if (input.action === 'createVersion') this.publisher.retarget(job, { forceNew: true })
+      else {
+        const selected = (await this.releases(root)).find(row => row.id === input.releaseId && row.status !== 'unpublished')
+        if (!selected) throw new Error('版本已变化，请刷新并重新选择')
+        this.publisher.retarget(job, { release: selected })
+      }
     } else if (input.action === 'confirmSource') {
       if (!root || root.versionMode !== 'auto' || job.changed || job.fileKey || job.status !== 'review' || !job.versionReview?.sourceRequired) throw new Error('此任务无需确认来源')
       if (!sameSignature(await safeWatchFile(root, job.path), job.signature)) throw new Error('文件已变化，请重新扫描')
@@ -336,6 +347,34 @@ export class WatchService {
       if (reason) throw new Error(reason)
       job.sourceOverride = source
       delete job.release; delete job.versionReview
+      job.status = 'queued'; job.manuallyPaused = false; job.error = ''
+    } else if (input.action === 'selectAudio') {
+      const review = job.versionReview
+      if (!root || root.versionMode !== 'auto' || job.changed || job.fileKey || job.status !== 'review' || !review?.audioChoices?.length) {
+        throw new Error('此任务无需选择主音轨')
+      }
+      if (!review.audioChoices.some(choice => choice.index === input.audioIndex)) throw new Error('音轨已变化，请刷新后重新选择')
+      if (!sameSignature(await safeWatchFile(root, job.path), job.signature)) throw new Error('文件已变化，请重新扫描')
+      // 同时缺来源时必须一并确认，避免选完音轨后再被来源打断一次。
+      if (review.sourceRequired) {
+        const source = validateSource(input.source)
+        const reason = sourceReviewReason(releaseSource(basename(job.path, extname(job.path)), source))
+        if (reason) throw new Error(reason)
+        job.sourceOverride = source
+      }
+      job.audioTrackOverride = input.audioIndex
+      delete job.release; delete job.versionReview
+      job.status = 'queued'; job.manuallyPaused = false; job.error = ''
+    } else if (input.action === 'createVersion') {
+      const draft = job.versionReview?.suggestedVersion
+      if (!root || root.versionMode !== 'auto' || job.changed || job.fileKey || job.status !== 'review' || !draft) {
+        throw new Error('此任务不能按实测规格新建版本')
+      }
+      if (!sameSignature(await safeWatchFile(root, job.path), job.signature)) throw new Error('文件已变化，请重新扫描')
+      // 只固定卡片上展示的版本名；准备上传时仍重新检测，并拒绝同名或已下架的绑定。
+      const version = { name: draft.name, resolution: draft.resolution, dynamicRange: draft.dynamicRange }
+      job.release = { name: version.name, key: automaticReleaseKey(root, version), version, measuredConfirmed: true }
+      delete job.versionReview
       job.status = 'queued'; job.manuallyPaused = false; job.error = ''
     } else if (input.action === 'selectVersion' || input.action === 'refreshVersion') {
       if (!root || root.versionMode !== 'auto' || job.changed || job.fileKey || job.status !== 'review' || !job.versionReview) {
@@ -348,7 +387,10 @@ export class WatchService {
         if (!selected) throw new Error('版本已变化，请刷新并重新选择')
         // 异步查询期间文件可能被替换；再次确认后才固定人工选择。
         if (job.changed || !sameSignature(await safeWatchFile(root, job.path), job.signature)) throw new Error('文件已变化，请重新扫描')
-        job.release = { id: selected.id, name: selected.name, version: { name: selected.name, resolution: selected.resolution, dynamicRange: selected.dynamicRange } }
+        // 续集护栏下选择已有版本时一并绑定自动发布标识，同规格后续集直接沿用这次选择。
+        const followKey = job.versionReview.followKey
+        job.release = { id: selected.id, name: selected.name, version: { name: selected.name, resolution: selected.resolution, dynamicRange: selected.dynamicRange },
+          ...(followKey ? { key: followKey } : {}) }
       } else delete job.release
       delete job.versionReview
       job.status = 'queued'; job.manuallyPaused = false; job.error = ''

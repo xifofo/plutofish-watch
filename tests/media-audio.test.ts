@@ -4,7 +4,7 @@ import { mkdtemp, realpath, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { findProbe, probeFile } from '../src/main/probe'
+import { findProbe, measuredAudio, probeFile } from '../src/main/probe'
 import { matchMeasuredRelease, measuredReleaseVersion } from '../vendor/publisher/src/integrations/plutofish/release-selection'
 
 const cleanup: Array<() => Promise<unknown>> = []
@@ -31,3 +31,19 @@ test('MP2（电视录制 TS）与 MP3 音轨按实测规格自动新建并匹配
     expect(matchMeasuredRelease([existing], probed.media, file, preset).matchedId).toBe(existing.id)
   }
 }, 20_000) // 包含两次真实编码和检测，允许 Windows 冷启动子进程。
+
+test('本机探测与下载器同一主音轨规则：同规格归一、排除解说轨、识别 Atmos 与 DTS:X、不同规格保留候选', () => {
+  const audio = (patch: Record<string, unknown> = {}) => ({ codec_type: 'audio', codec_name: 'eac3', channels: 2, disposition: { default: 0 }, ...patch })
+  expect(measuredAudio([audio({ tags: { language: 'chi' } }), audio({ tags: { language: 'yue' } })]))
+    .toMatchObject({ status: 'confirmed', codec: 'eac3', channels: 2, evidence: 'uniform_tracks' })
+  expect(measuredAudio([audio({ codec_name: 'aac', disposition: { comment: 1 } }), audio({ channels: 6 })]))
+    .toMatchObject({ status: 'confirmed', channels: 6, index: 1, evidence: 'main_track' })
+  expect(measuredAudio([audio({ channels: 6, profile: 'Dolby Digital Plus + Dolby Atmos', disposition: { default: 1 } }), audio()]))
+    .toMatchObject({ codec: 'eac3', atmos: true, evidence: 'container' })
+  expect(measuredAudio([{ codec_type: 'audio', codec_name: 'dts', profile: 'DTS-HD MA + DTS:X', channels: 8 }]))
+    .toMatchObject({ codec: 'dtsx', channels: 8, evidence: 'single_track' })
+  const mixed = measuredAudio([audio(), audio({ codec_name: 'aac' })])
+  expect(mixed.status).toBe('ambiguous')
+  expect(mixed.tracks?.map(track => track.codec)).toEqual(['eac3', 'aac'])
+  expect(measuredAudio([{ codec_type: 'video' }])).toEqual({ status: 'none' })
+})

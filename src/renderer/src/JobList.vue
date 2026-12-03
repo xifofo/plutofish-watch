@@ -16,6 +16,8 @@ const seasonFor = (job: WatchJob) => {
 }
 const sources = ref<Record<string, ReleaseSource>>({})
 const versions = ref<Record<string, string>>({})
+// 主音轨草稿按任务记录；空字符串表示尚未选择。
+const audios = ref<Record<string, string>>({})
 const labels: Record<string, string | number> = { waiting: '等待文件稳定', queued: '等待上传', preparing: '检测与校验', review: '待确认集号', processing: '准备上传', uploading: '上传中', paused: '已暂停', failed: '失败', completed: '已完成', duplicate: '重复已跳过', cancelled: '已取消' }
 const filtered = computed(() => [...props.jobs].reverse().filter(j =>
   (filter.value === 'all' || (filter.value === 'active' ? ['waiting', 'queued', 'preparing', 'processing', 'uploading', 'paused'].includes(j.status)
@@ -24,7 +26,7 @@ const filtered = computed(() => [...props.jobs].reverse().filter(j =>
 const visible = computed(() => filtered.value.slice(0, props.compact ? 6 : page.value * 40))
 const size = (n: number) => n >= 1073741824 ? `${(n / 1073741824).toFixed(2)} GB` : `${(n / 1048576).toFixed(1)} MB`
 const percent = (job: WatchJob) => Math.max(0, Math.min(100, job.transfer && job.signature.size > 0 ? job.transfer.sentBytes / job.signature.size * 100 : job.percent))
-const phase = (j: WatchJob) => j.status === 'failed' && j.retry?.nextAt ? '等待自动重试' : j.seasonReview && j.status === 'review' ? '待确认季集' : j.versionReview && j.status === 'review' ? (j.versionReview.sourceRequired ? '待确认来源' : '待确认版本') : j.reused && j.status === 'completed' ? '已复用' : ({ probing: '检测媒体规格', checking: '检查是否已上传', hashing: '计算文件校验', uploading: j.reused ? '复用已有文件' : '上传中', verifying: '核验网盘文件', reporting: '登记资源' })[j.phase ?? ''] || labels[j.status] || j.status
+const phase = (j: WatchJob) => j.status === 'failed' && j.retry?.nextAt ? '等待自动重试' : j.seasonReview && j.status === 'review' ? '待确认季集' : j.versionReview && j.status === 'review' ? (j.versionReview.audioChoices?.length ? '待选择主音轨' : j.versionReview.sourceRequired ? '待确认来源' : '待确认版本') : j.reused && j.status === 'completed' ? '已复用' : ({ probing: '检测媒体规格', checking: '检查是否已上传', hashing: '计算文件校验', uploading: j.reused ? '复用已有文件' : '上传中', verifying: '核验网盘文件', reporting: '登记资源' })[j.phase ?? ''] || labels[j.status] || j.status
 const ed2kLabel = (j: WatchJob) => j.ed2k?.state === 'running' ? `ED2K ${Math.floor(j.ed2k.pct * 100)}%`
   : j.ed2k?.state === 'done' ? (j.ed2kSaved ? 'ED2K 已同步' : 'ED2K 待同步')
   : j.ed2k?.state === 'failed' ? 'ED2K 待重试' : 'ED2K 排队中'
@@ -84,12 +86,20 @@ function retentionLabel(job: WatchJob): string {
         <details v-if="job.ed2k" class="ed2k-details"><summary>{{ ed2kLabel(job) }}</summary><input v-if="job.ed2k.link" readonly :value="job.ed2k.link" aria-label="ED2K 链接" @focus="($event.target as HTMLInputElement).select()" /><p v-else-if="job.ed2k.message" class="hint">{{ job.ed2k.message }}</p></details>
         <div v-if="job.status === 'review' && job.versionReview" class="version-review">
           <p class="hint">{{ job.versionReview.detected }}</p>
-          <div v-if="job.versionReview.sourceRequired" class="source-review"><SourceFields :model-value="sources[job.id] ?? job.versionReview.source" :disabled="busy" @update:model-value="sources[job.id] = $event" /><button class="button secondary small" :disabled="busy" @click="emit('action', { id: job.id, action: 'confirmSource', source: { ...(sources[job.id] ?? job.versionReview.source) } })">确认来源并重试</button></div>
+          <div v-if="job.versionReview.sourceRequired" class="source-review"><SourceFields :model-value="sources[job.id] ?? job.versionReview.source" :disabled="busy" @update:model-value="sources[job.id] = $event" /><button v-if="!job.versionReview.audioChoices?.length" class="button secondary small" :disabled="busy" @click="emit('action', { id: job.id, action: 'confirmSource', source: { ...(sources[job.id] ?? job.versionReview.source) } })">确认来源并重试</button></div>
+          <div v-if="job.versionReview.audioChoices?.length" class="version-controls audio-review">
+            <select :value="audios[job.id] ?? ''" :aria-label="`${job.relativePath} 的主音轨`" @change="audios[job.id] = ($event.target as HTMLSelectElement).value"><option value="" disabled>选择主音轨</option><option v-for="a in job.versionReview.audioChoices" :key="a.index" :value="String(a.index)">{{ a.label }}</option></select>
+            <button class="button secondary small" :disabled="busy || !audios[job.id]" @click="emit('action', { id: job.id, action: 'selectAudio', audioIndex: Number(audios[job.id]), ...(job.versionReview.sourceRequired ? { source: { ...(sources[job.id] ?? job.versionReview.source) } } : {}) })">{{ job.versionReview.sourceRequired ? '确认主音轨与来源并继续' : '确认主音轨并继续' }}</button>
+          </div>
+          <div v-if="job.versionReview.suggestedVersion" class="version-controls">
+            <span class="hint suggested-version">新建：{{ job.versionReview.suggestedVersion.name }}</span>
+            <button class="button secondary small" :disabled="busy" @click="emit('action', { id: job.id, action: 'createVersion' })">{{ job.versionReview.recommendedId || job.versionReview.reportGuard ? '确认新建独立版本' : '按此规格新建版本' }}</button>
+          </div>
           <div class="version-controls">
-            <select v-if="job.versionReview.choices.length" :value="versions[job.id] ?? ''" :aria-label="`${job.relativePath} 的版本`" @change="versions[job.id] = ($event.target as HTMLSelectElement).value"><option value="" disabled>选择已有版本</option><option v-for="r in job.versionReview.choices" :key="r.id" :value="r.id">{{ r.name }}</option></select>
-            <span v-else-if="!job.versionReview.sourceRequired" class="hint">请检查媒体规格与文件名，再刷新。</span>
-            <button v-if="job.versionReview.choices.length" class="button secondary small" :disabled="busy || !versions[job.id]" @click="emit('action', { id: job.id, action: 'selectVersion', releaseId: versions[job.id] })">确认版本</button>
-            <button class="link" :disabled="busy" @click="versions[job.id] = ''; emit('action', { id: job.id, action: 'refreshVersion' })">刷新版本</button>
+            <select v-if="job.versionReview.choices.length" :value="versions[job.id] || job.versionReview.recommendedId || ''" :aria-label="`${job.relativePath} 的版本`" @change="versions[job.id] = ($event.target as HTMLSelectElement).value"><option value="" disabled>选择已有版本</option><option v-for="r in job.versionReview.choices" :key="r.id" :value="r.id">{{ r.name }}{{ r.latestEpisode !== undefined ? `（更新至第 ${r.latestEpisode} 集）` : '' }}{{ r.id === job.versionReview.recommendedId ? ' · 推荐' : '' }}</option></select>
+            <span v-else-if="!job.versionReview.sourceRequired && !job.versionReview.audioChoices?.length && !job.versionReview.suggestedVersion" class="hint">请检查媒体规格与文件名，再刷新。</span>
+            <button v-if="job.versionReview.choices.length" class="button secondary small" :disabled="busy || !(versions[job.id] || job.versionReview.recommendedId)" @click="emit('action', { id: job.id, action: 'selectVersion', releaseId: versions[job.id] || job.versionReview.recommendedId })">{{ job.versionReview.recommendedId ? '归入此版本' : '确认版本' }}</button>
+            <button class="link" :disabled="busy" @click="versions[job.id] = ''; audios[job.id] = ''; emit('action', { id: job.id, action: 'refreshVersion' })">刷新版本</button>
           </div>
         </div>
         <div v-else-if="job.status === 'review'" class="review-row"><input :value="seasons[job.id] ?? seasonFor(job)" type="number" min="0" max="10000" placeholder="季号" :aria-label="`${job.relativePath} 的季号`" @input="seasons[job.id] = ($event.target as HTMLInputElement).value" /><input v-model="episode[job.id]" type="number" min="0" max="100000" placeholder="集号" :aria-label="`${job.relativePath} 的集号`" /><button class="button secondary small" :disabled="busy || !String(episode[job.id] ?? '').trim() || !String(seasons[job.id] ?? seasonFor(job) ?? '').trim()" @click="emit('action', { id: job.id, action: 'confirm', seasonNumber: Number(seasons[job.id] ?? seasonFor(job)), episodeNumber: Number(episode[job.id]) })">确认入队</button></div>
@@ -120,4 +130,5 @@ function retentionLabel(job: WatchJob): string {
 .version-review{margin-top:8px}
 .version-controls{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:6px}
 .version-controls select{flex:1;min-width:160px;width:auto;margin:0;max-width:100%}
+.suggested-version{flex:1;min-width:160px;overflow-wrap:anywhere}
 </style>

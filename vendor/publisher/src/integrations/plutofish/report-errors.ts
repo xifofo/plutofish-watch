@@ -16,6 +16,9 @@ const reasons: Record<string, { message: string; retryable: boolean }> = {
   CONTENT_RETRY_REQUIRED: { message: '失败后的上报需要新的重试编号，请从原任务重试', retryable: false },
   PUBLISHER_RELEASE_CONFLICT: { message: '版本标识已绑定其他作品或季，请核对目标版本', retryable: false },
   PUBLISHER_WORK_CHANGED: { message: '作品关联已改变，请核对作品信息后重新上报', retryable: false },
+  PUBLISHER_SEQUEL_SPLIT_GUARD: { message: '同季已有相近版本，为避免同一季拆成多个版本已暂停登记；请选择归入已有版本，或确认新建独立版本', retryable: false },
+  PUBLISHER_AUDIO_VERSION_AMBIGUOUS: { message: '同季存在多个同规格版本，请先在后台合并，或明确选择已有版本', retryable: false },
+  PUBLISHER_RELEASE_UNPUBLISHED: { message: '同季同名版本已下架，请在后台恢复该版本，或选择其他版本', retryable: false },
 }
 
 export function resourceReportReason(code: unknown): { message: string; retryable: boolean } | undefined {

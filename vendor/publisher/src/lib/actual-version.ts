@@ -1,3 +1,4 @@
+import { audioTrackSpec } from './audio-tracks'
 import { human } from './util'
 
 /** Only stable, serializable identifiers belong here; never signed URLs or gateway payloads. */
@@ -25,8 +26,21 @@ export type MediaSpecs = {
   audio?: {
     status: 'confirmed' | 'ambiguous' | 'none'; index?: number; trackId?: number
     codec?: string; channels?: number; atmos?: boolean
-    evidence?: 'container' | 'mp4_enabled' | 'mux_order' | 'single_track'
+    /**
+     * container/mp4_enabled/mux_order/single_track 来自容器证据；main_track 为排除解说等辅助轨后唯一的主轨；
+     * uniform_tracks 为多条主轨规格完全一致；filename_match 为文件名声明唯一命中；user_selected 为人工指定。
+     */
+    evidence?: 'container' | 'mp4_enabled' | 'mux_order' | 'single_track' | 'main_track' | 'uniform_tracks' | 'filename_match' | 'user_selected'
+    /** 多音轨候选；歧义或按同规格归一时保留，供文件名消歧、人工选主轨与诊断展示。 */
+    tracks?: AudioTrack[]
   }
+}
+/** 单条音轨候选；index 为第几条音轨（从 0 起），不是容器流序号。 */
+export type AudioTrack = {
+  index: number; codec?: string; channels?: number; atmos?: boolean
+  language?: string; title?: string; default?: boolean
+  /** 解说、口述影像或听障辅助轨，不参与主音轨判定。 */
+  commentary?: boolean
 }
 /** Measured file information shared by providers, without Tencent rendition identity. */
 export type CompletedMedia = { media: MediaSpecs; file: { size: number } }
@@ -156,11 +170,20 @@ export function actualVersionText(record: ActualVersion): string {
   return `实际版本：${label}；${match}`
 }
 
+/** 音轨摘要：已确认写规格，歧义列出全部候选，无音轨明确写出；旧记录没有音轨信息时不显示。 */
+function audioSummary(audio: MediaSpecs['audio']): string {
+  if (!audio) return ''
+  if (audio.status === 'none') return '无音轨'
+  if (audio.status === 'confirmed') return audio.codec ? audioTrackSpec(audio) : ''
+  return audio.tracks?.length ? `多音轨（${audio.tracks.map(t => `#${t.index + 1} ${audioTrackSpec(t)}`).join(' / ')}）` : '多音轨未确认'
+}
+
 /** Download rows show measured file specs; rendition identity stays in the diagnostic record. */
 export function actualVersionSummary<T extends FileMedia>(record: T): string {
   const media = record.media
   const specs = media?.status === 'probed' ? [media.width && media.height ? `${media.width}×${media.height}` : '',
     media.codec?.toUpperCase(), media.fps ? `${Number(media.fps.toFixed(2))}fps` : '', media.dynamicRange,
+    audioSummary(media.audio),
     media.videoBitrate ? `视频 ${(media.videoBitrate / 1_000_000).toFixed(2)} Mbps` : ''] : []
   if (record.file && Number.isFinite(record.file.size) && record.file.size > 0) specs.push(human(record.file.size))
   return specs.filter(Boolean).join(' · ')

@@ -4,6 +4,7 @@ import { appendFileSync, closeSync, mkdirSync, openSync, readSync, statSync } fr
 import { homedir } from 'node:os'
 import { dirname, extname, join } from 'node:path'
 import type { ActualVersion, CompletedMedia, GVSActualRecord, MediaSpecs } from './actual-version.ts'
+import { audioStreamAtmos, audioStreamCodec, audioTracksFromStreams, mainAudioTrack } from './audio-tracks.ts'
 import { sdrOnlyVideo } from './media-codec.ts'
 import { readMp4Tracks, type Mp4Track } from './mp4box.ts'
 import { lookHostFFmpeg, lookMP4Box, tuiBinDir } from './tools.ts'
@@ -52,7 +53,9 @@ export type ProbeAudioOptions = {
 function defaultAudio(streams: Array<Record<string, any>>, options: ProbeAudioOptions): NonNullable<MediaSpecs['audio']> {
   const tracks = streams.filter(s => s.codec_type === 'audio')
   if (!tracks.length) return { status: 'none' }
-  if (options.enabledAudioTrackIds?.length === 0) return { status: 'ambiguous' }
+  // 候选清单与 tracks 同序；歧义时随结果保留，供文件名消歧与人工选主轨。
+  const listed = audioTracksFromStreams(streams)
+  if (options.enabledAudioTrackIds?.length === 0) return { status: 'ambiguous', tracks: listed }
   let index = -1, evidence: NonNullable<MediaSpecs['audio']>['evidence']
   if (options.enabledAudioTrackIds !== undefined) {
     const enabled = tracks.map((s, i) => options.enabledAudioTrackIds!.includes(Number(s.id)) ? i : -1).filter(i => i >= 0)
@@ -68,17 +71,22 @@ function defaultAudio(streams: Array<Record<string, any>>, options: ProbeAudioOp
   if (index < 0 && tracks.length === 1 && (options.enabledAudioTrackIds === undefined || options.enabledAudioTrackIds.length === 1)) {
     index = 0; evidence = 'single_track'
   }
-  if (index < 0) return { status: 'ambiguous' }
+  // 容器证据不足时排除辅助轨、按唯一主轨默认或同规格归一；MP4 不采信 FFmpeg 推断的 default。
+  if (index < 0) {
+    const main = mainAudioTrack(listed, { defaults: options.enabledAudioTrackIds === undefined })
+    if (main) { index = main.index; evidence = main.evidence }
+  }
+  if (index < 0) return { status: 'ambiguous', tracks: listed }
   const audio = tracks[index]!
   const mp4 = options.mp4AudioTracks?.find(t => t.type === 'soun' && t.id === Number(audio.id))
-  const tag = mp4?.codec || audio.codec_tag_string
-  // MKV 里的 DTS:X 编码名仍是 dts，只有 profile（DTS-HD MA + DTS:X）能看出来。
-  const codec = /^dts[xy]$/.test(tag || '') || (audio.codec_name === 'dts' && /DTS:X/i.test(String(audio.profile || ''))) ? 'dtsx'
-    : typeof audio.codec_name === 'string' && audio.codec_name !== 'unknown' ? audio.codec_name : undefined
+  // MKV 里的 DTS:X 编码名仍是 dts，只有 profile（DTS-HD MA + DTS:X）或 MP4 样本类型能看出来。
+  const codec = audioStreamCodec(audio, mp4?.codec)
   const channels = positive(audio.channels) || positive(mp4?.channels)
   return { status: 'confirmed', index, evidence, ...(positive(audio.id) ? { trackId: Number(audio.id) } : {}),
     ...(codec ? { codec } : {}), ...(channels ? { channels } : {}),
-    ...(/atmos|\bjoc\b/i.test(String(audio.profile || '')) ? { atmos: true } : {}) }
+    ...(audioStreamAtmos(audio) ? { atmos: true } : {}),
+    // 只在按辅助轨过滤或同规格归一确认时附带候选，便于核对；容器证据确认的结果保持原样。
+    ...(evidence === 'main_track' || evidence === 'uniform_tracks' ? { tracks: listed } : {}) }
 }
 
 export function mediaSpecsFromProbe(payload: string, options: ProbeAudioOptions = {}): MediaSpecs {

@@ -3,7 +3,8 @@
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { promisify } from 'node:util'
-import type { CompletedMedia } from '../../vendor/publisher/src/lib/actual-version'
+import type { CompletedMedia, MediaSpecs } from '../../vendor/publisher/src/lib/actual-version'
+import { audioTracksFromStreams, mainAudioTrack } from '../../vendor/publisher/src/lib/audio-tracks'
 import type { MediaTracks } from '../shared/model'
 
 const execute = promisify(execFile)
@@ -56,6 +57,30 @@ export function readTracks(streams: any[]): MediaTracks {
   return { audio, subtitles }
 }
 
+/**
+ * 主音轨判定与下载器成品探测同一套规则：单轨 → 唯一 default → 排除解说等辅助轨 → 同规格归一；
+ * 仍无法确定时保留全部候选，交给文件名消歧或人工选择。DTS:X 与 Atmos 由共享规则从 profile 识别。
+ */
+export function measuredAudio(streams: any[]): NonNullable<MediaSpecs['audio']> {
+  const tracks = audioTracksFromStreams(streams)
+  if (!tracks.length) return { status: 'none' }
+
+  const defaults = tracks.filter(track => track.default)
+  const picked = tracks.length === 1 ? { index: 0, evidence: 'single_track' as const }
+    : defaults.length === 1 ? { index: defaults[0]!.index, evidence: 'container' as const }
+      : mainAudioTrack(tracks)
+  if (!picked) return { status: 'ambiguous', tracks }
+
+  const track = tracks[picked.index]!
+  return {
+    status: 'confirmed', index: picked.index, evidence: picked.evidence,
+    ...(track.codec ? { codec: track.codec } : {}), ...(track.channels ? { channels: track.channels } : {}),
+    ...(track.atmos ? { atmos: true } : {}),
+    // 按辅助轨过滤或同规格归一确认时保留候选，便于人工改选与核对。
+    ...(picked.evidence === 'main_track' || picked.evidence === 'uniform_tracks' ? { tracks } : {}),
+  }
+}
+
 export async function probeFile(tool: string, path: string, size: number, signal: AbortSignal): Promise<CompletedMedia & { tracks: MediaTracks }> {
   let output: string
   try {
@@ -75,9 +100,6 @@ export async function probeFile(tool: string, path: string, size: number, signal
   }
   const transfer = video.color_transfer
   const dv = video.side_data_list?.some((s: any) => /dovi/i.test(s.side_data_type ?? ''))
-  const audios = streams.filter((s: any) => s.codec_type === 'audio')
-  const audio = audios.length === 1 ? audios[0] : audios.filter((s: any) => s.disposition?.default === 1).length === 1
-    ? audios.find((s: any) => s.disposition?.default === 1) : null
   const fps = [video.avg_frame_rate, video.r_frame_rate].map(value => {
     const parts = String(value ?? '').split('/').map(Number)
     return parts.length === 2 ? parts[0] / parts[1] : parts[0]
@@ -89,8 +111,7 @@ export async function probeFile(tool: string, path: string, size: number, signal
       status: 'probed', width: video.width, height: video.height, codec: String(video.codec_name),
       ...(fps ? { fps } : {}),
       dynamicRange: dv ? 'DV' : transfer === 'smpte2084' ? 'HDR10' : transfer === 'arib-std-b67' ? 'HLG' : 'SDR',
-      audio: audio ? { status: 'confirmed', codec: audio.codec_name, channels: audio.channels, evidence: audios.length === 1 ? 'single_track' : 'container' }
-        : { status: audios.length ? 'ambiguous' : 'none' },
+      audio: measuredAudio(streams),
     },
   }
 }

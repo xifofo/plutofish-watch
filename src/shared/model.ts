@@ -100,13 +100,34 @@ export type WatchJob = {
     id?: string; name: string
     /** 待创建版本使用稳定键；服务端登记时创建，后续集数复用同一绑定。 */
     key?: string; version?: { name: string; resolution: string; dynamicRange: string }
+    /** 运营在任务卡片确认「按实测规格新建」；跳过文件名与实测的比对，仍拒绝同名或已下架绑定。 */
+    measuredConfirmed?: boolean
   }
   sourceOverride?: ReleaseSource
-  versionReview?: { reason: string; detected: string; choices: Release[]; source?: ReleaseSource; sourceRequired?: boolean }
+  /** 人工指定的主音轨（第几条音轨，从 0 起）；文件改变或候选不再存在时作废。 */
+  audioTrackOverride?: number
+  versionReview?: VersionReview
   /** 用户暂停与目录暂停分开，恢复目录不会恢复用户主动暂停的任务。 */
   manuallyPaused?: boolean; changed?: boolean
   /** 探测时读出的轨道，补报成功后删除；历史任务没有时由补报流程按原文件重新探测。 */
   tracks?: MediaTracks; media?: MediaReport
+}
+/**
+ * 自动归类无法继续时的待确认项。音轨、来源与版本选择同屏给出，一次确认全部解决；
+ * suggestedVersion 仅在作品下没有同规格或同名版本时提供，避免借新建另拆版本。
+ */
+export type VersionReview = {
+  reason: string; detected: string; choices: Release[]; source?: ReleaseSource; sourceRequired?: boolean
+  audioChoices?: Array<{ index: number; label: string }>
+  suggestedVersion?: { name: string; resolution: string; dynamicRange: string }
+  /** 续集护栏推荐归入的最接近版本（差异最少、更新最新）。 */
+  recommendedId?: string
+  /** 选择已有版本时同时绑定的自动发布标识，同规格后续集据此自动归入同一版本。 */
+  followKey?: string
+  /** 登记被服务端续集闸门拦下：文件已上传，只需改投版本后重试登记。 */
+  reportGuard?: boolean
+  /** reportGuard 的候选版本已读取。 */
+  loaded?: boolean
 }
 export type DiskState = {
   schemaVersion: 1; watches: WatchRoot[]; jobs: WatchJob[]
@@ -151,7 +172,8 @@ export interface WatchAPI {
   scan(): Promise<void>
   backfill(id: string): Promise<number>
   pauseAll(): Promise<void>
-  job(input: { id: string; action: 'pause' | 'resume' | 'cancel' | 'confirm' | 'selectVersion' | 'refreshVersion' | 'confirmSource'; episodeNumber?: number; seasonNumber?: number; releaseId?: string; source?: ReleaseSource }): Promise<void>
+  /** selectAudio 可同时带 source，一次解决多音轨与来源；createVersion 按卡片展示的实测规格新建版本。 */
+  job(input: { id: string; action: 'pause' | 'resume' | 'cancel' | 'confirm' | 'selectVersion' | 'refreshVersion' | 'confirmSource' | 'selectAudio' | 'createVersion'; episodeNumber?: number; seasonNumber?: number; releaseId?: string; source?: ReleaseSource; audioIndex?: number }): Promise<void>
   reveal(id: string): Promise<void>
   onChange(callback: (state: Snapshot) => void): () => void
   update: {

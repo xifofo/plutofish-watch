@@ -11,20 +11,25 @@ import type { OSSFactory } from '../../vendor/publisher/src/integrations/plutofi
 import type { WatchConnection } from './connection'
 import { MediaReporter } from './media-report'
 import { fingerprint } from '../../vendor/publisher/src/integrations/plutofish/upload-file'
-import type { WatchJob, WatchRoot } from '../shared/model'
+import type { VersionReview, WatchJob, WatchRoot } from '../shared/model'
 import { WatchStore } from './store'
 import { automaticReleaseKey, releaseKey, stableKey, targetKey } from './bindings'
 import { safeWatchFile, sameSignature, watchPathFor } from './files'
 import { validateRetention } from '../shared/retention'
 import { findProbe, probeFile } from './probe'
 import { watchVersionChoices } from './versions'
-import { matchMeasuredRelease, measuredReleaseVersion } from '../../vendor/publisher/src/integrations/plutofish/release-selection'
+import { matchMeasuredRelease, measuredReleaseVersion, measuredVersionDraft, type MeasuredReleaseMatch, type ReleaseOption } from '../../vendor/publisher/src/integrations/plutofish/release-selection'
 import { tierHeight } from '../../vendor/publisher/src/lib/name'
-import { releaseSource, sourceReviewReason, normalizeRange } from '../../vendor/publisher/src/integrations/plutofish/release-specs'
-import { actualVersionSummary } from '../../vendor/publisher/src/lib/actual-version'
+import { matchingReleases, releaseSource, sourceReviewReason, normalizeRange, type ReleaseSource } from '../../vendor/publisher/src/integrations/plutofish/release-specs'
+import { actualVersionSummary, type CompletedMedia } from '../../vendor/publisher/src/lib/actual-version'
+import { audioTrackLabel, selectAudioTrack } from '../../vendor/publisher/src/lib/audio-tracks'
 import type { RetentionOptions } from '../../vendor/publisher/src/integrations/plutofish/publication-retention'
 import { OneTimeBatches } from './one-time'
 import { resolveJobEpisode } from './job-episode'
+import { loadedGuardReview, reportGuardReview, sequelGuardCode, sequelReview } from './split-guard'
+
+/** 升级前把多音轨误判、缺帧率等统称为此文案；启动时按新规则重新检测这类任务。 */
+const legacyIncompleteMedia = '媒体规格不完整，请选择版本'
 
 export class WatchPublisher {
   readonly worker: PublicationWorker
@@ -76,13 +81,20 @@ export class WatchPublisher {
           this.worker.control(draft.fileKey, 'cancel')
           continue
         }
-        if (job.status === 'failed') {
+        // 被续集闸门拦下待选版本的任务保持待确认，不自动重新登记。
+        if (job.status === 'failed' || (job.status === 'review' && job.versionReview?.reportGuard)) {
           this.worker.control(draft.fileKey, 'pause')
           continue
         }
         this.worker.control(draft.fileKey, 'pause')
         job.status = job.manuallyPaused ? 'paused' : 'queued'
       }
+    }
+    // 升级前的「媒体规格不完整」多为同规格多音轨误判；重新检测，能自动归类的直接继续，其余显示精确原因与出口。
+    for (const job of this.store.data.jobs) {
+      if (job.status !== 'review' || job.fileKey || job.manuallyPaused || job.changed || job.versionReview?.reason !== legacyIncompleteMedia) continue
+      delete job.versionReview
+      job.status = 'queued'; job.error = ''
     }
     // 已完成但还没补报轨道的任务（含升级前的历史任务）排队补报。
     this.media.restore()
@@ -98,6 +110,7 @@ export class WatchPublisher {
     // 恢复只能从显式入队开始，已完成的上传回执仍按事实接收。
     if (job.status === 'cancelled' && progress.stage !== 'completed') { delete job.retry; return }
     if (job.status === 'failed' && !['failed', 'completed', 'cancelled'].includes(progress.stage)) return
+    if (job.status === 'review' && job.versionReview?.reportGuard && !['completed', 'cancelled'].includes(progress.stage)) return
     // 恢复与重试先核对文件；旧暂停/失败快照的同步回执不能吞掉待核对队列。
     if (!job.preparationError && !(['paused', 'failed'].includes(progress.stage) && ['queued', 'preparing'].includes(job.status) && !job.manuallyPaused)) {
       job.status = job.manuallyPaused && !['completed', 'cancelled'].includes(progress.stage) ? 'paused' : progress.stage as WatchJob['status']
@@ -112,7 +125,12 @@ export class WatchPublisher {
     job.retention = draft.retention ? structuredClone(draft.retention) : undefined
     job.error = job.preparationError || progress.error || (progress.stage === 'completed' && !progress.synced ? '上传完成，等待任务状态同步' : '')
     if (!job.preparationError) job.errorDetails = progress.errorDetails
-    if (!job.preparationError && progress.stage === 'failed' && job.status === 'failed') {
+    if (!job.preparationError && progress.stage === 'failed' && job.status === 'failed' && progress.errorDetails?.code === sequelGuardCode) {
+      // 续集闸门不是故障：转为待确认版本，候选在下一节拍读取。
+      delete job.retry
+      job.status = 'review'
+      job.versionReview = reportGuardReview(job, draft)
+    } else if (!job.preparationError && progress.stage === 'failed' && job.status === 'failed') {
       if (progress.failure?.retryable) this.scheduleRetry(job, progress.failure.retryAfterMs, progress.failure.id)
       else delete job.retry
     } else if (!job.preparationError && ['completed', 'cancelled'].includes(progress.stage)) delete job.retry
@@ -146,6 +164,33 @@ export class WatchPublisher {
       return
     }
     job.retry = { attempt, failureId, nextAt: this.now() + Math.max(retryDelay(attempt, this.retryOptions.baseMs, this.retryOptions.maxMs), retryAfterMs) }
+  }
+
+  /** 人工指定的主音轨只在候选仍存在时生效；重新探测后候选变化即作废，回到自动判定。 */
+  private withAudioOverride(job: WatchJob, measured: CompletedMedia): CompletedMedia {
+    if (job.audioTrackOverride === undefined) return measured
+    const media = selectAudioTrack(measured.media, job.audioTrackOverride)
+    if (media) return { ...measured, media }
+    delete job.audioTrackOverride
+    return measured
+  }
+
+  /**
+   * 同屏给出全部待确认项：主音轨候选、来源与「按实测新建」草稿。草稿与作品下已有的同规格
+   * 或同名版本（含已下架）冲突时不提供，运营只能选择已有版本，避免另建拆版。
+   */
+  private versionReview(match: MeasuredReleaseMatch, measured: CompletedMedia, items: ReleaseOption[], choices: VersionReview['choices'],
+    source: ReleaseSource, path: string, root: WatchRoot, preset: ReleaseSource = {}): VersionReview {
+    const draft = measuredVersionDraft(measured.media, path, root.seasonNumber, preset)
+    const taken = !!draft && (matchingReleases(items, draft.name).length > 0
+      || items.some(row => row.name.toUpperCase() === draft.name.toUpperCase()))
+
+    return {
+      reason: match.reason, detected: actualVersionSummary(measured), choices, source,
+      sourceRequired: !!sourceReviewReason(source),
+      ...(match.audioChoices?.length ? { audioChoices: match.audioChoices.map(track => ({ index: track.index, label: audioTrackLabel(track) })) } : {}),
+      ...(draft && !taken ? { suggestedVersion: draft } : {}),
+    }
   }
 
   private eligible(root?: WatchRoot): boolean {
@@ -202,6 +247,7 @@ export class WatchPublisher {
     }
     // 轨道补报只是元数据，暂停上传时照常进行；每个节拍最多一个任务。
     await this.media.tick()
+    await this.loadGuardChoices()
     if (this.preparing || this.store.data.uploadsPaused) return
     // 两个传输和两个已准备文件足够衔接；长队列逐步处理，避免反复淘汰摘要缓存或持续抢磁盘。
     if (this.store.data.jobs.filter(j => ['processing', 'uploading'].includes(j.status) && this.eligible(this.store.rootFor(j))).length >= 4) return
@@ -223,6 +269,33 @@ export class WatchPublisher {
     await promise
   }
 
+  /** 登记被续集闸门拦下的任务补齐候选版本；每个节拍最多查询一个，失败时提示手动刷新。 */
+  private async loadGuardChoices(): Promise<void> {
+    const job = this.store.data.jobs.find(j => j.status === 'review' && j.versionReview?.reportGuard && !j.versionReview.loaded && !j.changed)
+    const root = job && this.store.rootFor(job)
+    if (!job || !root || !this.eligible(root)) return
+    let review: VersionReview
+    try {
+      const catalog = await watchVersionChoices(this.connection, root, new AbortController().signal, job.release?.key)
+      review = loadedGuardReview(job.versionReview!, job, catalog.items.filter(row => row.status !== 'unpublished'))
+    } catch {
+      review = { ...job.versionReview!, loaded: true, reason: `${job.versionReview!.reason}（候选版本读取失败，请点「刷新版本」）` }
+    }
+    if (job.status !== 'review' || !job.versionReview?.reportGuard) return
+    job.versionReview = review
+    this.store.save(); this.changed()
+  }
+
+  /** 登记被拦下的任务改投已有版本或确认新建：网盘文件与上传回执沿用，重新入队后只重试登记。 */
+  retarget(job: WatchJob, target: { release: { id: string; name: string } } | { forceNew: true }): void {
+    if (!job.fileKey || !job.release || job.status !== 'review' || !job.versionReview?.reportGuard) throw new Error('此任务无需重新选择版本')
+    this.worker.retarget(job.fileKey, 'release' in target ? { existingReleaseId: target.release.id } : { forceNew: true })
+    if ('release' in target) job.release = { ...job.release, id: target.release.id, name: target.release.name, measuredConfirmed: undefined }
+    else job.release.measuredConfirmed = true
+    delete job.versionReview; delete job.retry; delete job.preparationError
+    job.status = 'queued'; job.error = ''; job.manuallyPaused = false
+  }
+
   private registerBatchDeletions(): void {
     this.worker.localFilesDeleted(this.store.data.jobs.filter(job => job.fileKey &&
       this.store.data.watches.some(root => root.id === job.watchId && root.mode === 'once' && root.batch?.deletedAt !== undefined)).map(job => job.fileKey!))
@@ -236,32 +309,40 @@ export class WatchPublisher {
       this.connection.assertBinding(root.binding)
       const before = await safeWatchFile(root, job.path)
       if (!sameSignature(before, job.signature)) throw new Error('文件已改变，等待目录重新扫描')
-      const { tracks, ...measured } = await probeFile(findProbe(this.store.data.ffprobe), job.path, before.size, signal)
+      const { tracks, ...probed } = await probeFile(findProbe(this.store.data.ffprobe), job.path, before.size, signal)
       this.media.record(job, tracks)
+      // 人工指定的主音轨同时用于归类、版本命名和发布清单，保证三处规格一致。
+      const measured = this.withAudioOverride(job, probed)
       if (!job.release || (!job.release.id && job.release.key)) {
         if (root.versionMode === 'auto') {
           const preset = job.sourceOverride ?? root.sourcePreset
           const source = releaseSource(basename(job.path, extname(job.path)), preset)
-          const valid = matchMeasuredRelease([], measured.media, job.path, preset)
+          // 运营已在卡片上确认按实测新建：不再比对文件名差异，仍须通过同名与下架绑定检查。
+          const confirmed = !!job.release?.measuredConfirmed
+          const accepted: MeasuredReleaseMatch = { canCreate: true, reason: '' }
+          const valid = confirmed ? accepted : matchMeasuredRelease([], measured.media, job.path, preset)
           const version = job.release?.version ?? (valid.canCreate ? measuredReleaseVersion(measured.media, job.path, root.seasonNumber, preset) : undefined)
           const key = job.release?.key ?? (version ? automaticReleaseKey(root, version) : undefined)
           const catalog = await watchVersionChoices(this.connection, root, signal, key)
           const choices = catalog.items.filter(row => row.status !== 'unpublished')
-          const match = matchMeasuredRelease(catalog.items, measured.media, job.path, preset)
+          const match = confirmed ? accepted : matchMeasuredRelease(catalog.items, measured.media, job.path, preset)
           const bound = catalog.match === 'binding' ? catalog.items.find(row => row.id === catalog.matchedId) : undefined
           const selected = valid.canCreate && bound?.status !== 'unpublished'
             ? bound ?? choices.find(row => row.id === match.matchedId) : undefined
           // 下架绑定、同名但资料冲突的版本不能通过自动新建绕过。
           const nameExists = version && catalog.items.some(row => row.name.toUpperCase() === version.name.toUpperCase())
-          if (!selected && (!match.canCreate || !version || !key || bound || nameExists)) {
-            job.versionReview = { reason: match.reason, detected: actualVersionSummary(measured), choices, source, sourceRequired: !!sourceReviewReason(source) }
+          // 续集（第 2 集起）没有唯一命中已有版本、同季又有同画质相近版本时，不静默新建第二个版本。
+          const sequel = !selected && !confirmed && match.canCreate && !bound && !nameExists ? sequelReview(root, job, version, choices) : undefined
+          if (!selected && (!match.canCreate || !version || !key || bound || nameExists || sequel)) {
+            job.versionReview = this.versionReview(match, measured, catalog.items, choices, source, job.path, root, preset)
             if (bound || nameExists) job.versionReview.reason = '已有版本不可自动复用，请确认版本'
+            else if (sequel) Object.assign(job.versionReview, sequel, key ? { followKey: key } : {})
             job.status = 'review'; job.error = job.versionReview.reason
             return
           }
           signal.throwIfAborted()
           job.release = selected ? { id: selected.id, name: selected.name, key, version }
-            : { name: version!.name, key: key!, version: version! }
+            : { name: version!.name, key: key!, version: version!, ...(confirmed ? { measuredConfirmed: true } : {}) }
           // 新版本登记后查得目录 ID，将先前同键任务归一，避免跨目录/重命名绕过去重。
           if (selected && key) for (const previous of this.store.data.jobs) {
             const previousRoot = this.store.rootFor(previous)
@@ -330,6 +411,8 @@ export class WatchPublisher {
       this.store.save()
       const draft: PublicationDraft = {
         schemaVersion: 1, binding: root.binding, releaseKey: job.release.key ?? releaseKey(root, releaseId), fileKey: key, existingReleaseId: releaseId,
+        // 运营确认按实测新建独立版本时，告知服务端跳过续集防拆版检查。
+        ...(job.release.measuredConfirmed && !releaseId ? { forceNew: true } : {}),
         version: job.release.version,
         workTarget: root.work, title: root.title, categoryLabel: root.work.category, kind: 'video',
         directoryId: root.directoryId, directoryPath: root.directoryPath, seasonNumber: root.seasonNumber,

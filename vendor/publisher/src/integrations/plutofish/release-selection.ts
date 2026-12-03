@@ -1,8 +1,8 @@
 /** 发布版本选择：稳定绑定优先；规格只用于唯一候选推荐，用户选择随任务固定。 */
 import { createHash } from 'node:crypto'
-import { matchingReleases } from './release-specs'
+import { matchingReleases, type ReleaseMatchOptions } from './release-specs'
 import type { PublicationDraft } from './publication-types.ts'
-export { matchMeasuredRelease, measuredReleaseVersion } from './measured-release'
+export { matchMeasuredRelease, measuredReleaseVersion, measuredVersionDraft, resolveMeasuredAudio, type MeasuredReleaseMatch } from './measured-release'
 type ReleaseReader = { request<T>(binding: PublicationDraft['binding'], path: 'releases/query', body: unknown): Promise<T> }
 
 export type ReleaseOption = {
@@ -22,15 +22,16 @@ export type ReleaseChoices = {
 export type ReleaseSelection = { context: string } & ({ mode: 'existing'; releaseId: string } | { mode: 'new' })
 type ReleasePage = { items: ReleaseOption[]; total: number; page: number; pageSize: number; boundReleaseId?: string }
 
-export function matchRelease(items: ReleaseOption[], name: string, boundId?: string): Pick<ReleaseChoices, 'matchedId' | 'match'> {
+export function matchRelease(items: ReleaseOption[], name: string, boundId?: string, preview: Omit<ReleaseMatchOptions, 'allowMissingCodec'> = {}): Pick<ReleaseChoices, 'matchedId' | 'match'> {
   if (boundId && items.some(r => r.id === boundId)) return { matchedId: boundId, match: 'binding' }
   // 目录预览可能只有数字 profile，尚无视频编码；按其余规格找唯一候选，不把候选编码当作成品证据。
-  const matches = matchingReleases(items, name, { allowMissingCodec: true })
+  const matches = matchingReleases(items, name, { ...preview, allowMissingCodec: true })
   return matches.length === 1 ? { matchedId: matches[0]!.id, match: 'specs' } : {}
 }
 
 /** 每次入队重查候选；服务端或网络错误不能伪装成没有版本。 */
-export async function releaseChoices(connection: ReleaseReader, drafts: PublicationDraft[], name: string, includeSpecials = false): Promise<ReleaseChoices> {
+export async function releaseChoices(connection: ReleaseReader, drafts: PublicationDraft[], name: string, includeSpecials = false,
+  preview: Omit<ReleaseMatchOptions, 'allowMissingCodec'> = {}): Promise<ReleaseChoices> {
   const draft = drafts[0]
   if (!draft || drafts.some(d => d.releaseKey !== draft.releaseKey)) throw new Error('请分批选择同一季、同一版本的内容')
   const items: ReleaseOption[] = []
@@ -57,7 +58,7 @@ export async function releaseChoices(connection: ReleaseReader, drafts: Publicat
       if (!result.items.length || page >= 100) throw new Error('PlutoFish 版本列表未完整读取，请重试')
     }
   }
-  const matched = matchRelease(items.filter(item => item.seasonNumber === draft.seasonNumber), name, boundId)
+  const matched = matchRelease(items.filter(item => item.seasonNumber === draft.seasonNumber), name, boundId, preview)
   const context = createHash('sha256').update(JSON.stringify([draft.releaseKey, name, drafts.map(d => d.episodeNumber)])).digest('hex')
   return { context, name, items, seasonNumber: draft.seasonNumber, ...matched, needsChoice: !matched.matchedId && draft.seasonNumber !== undefined && !drafts.some(d => d.episodeNumber === 1) }
 }

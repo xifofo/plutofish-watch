@@ -116,20 +116,26 @@ export function parseReleaseSpecs(name: string, fallbackHeight?: number) {
     range: dynamic ? normalizeRange(dynamic) : undefined, rangeTag: dynamic, fps: fps ? Math.round(Number(fps)) : undefined, extras: tokens.sort().join('.') }
 }
 
-/** 两端共用同一匹配规则；下载前预览可缺少编码，成品仍要求完整编码，已知差异始终保留。 */
-export function matchingReleases(items: ReleaseOption[], name: string, options: { allowMissingCodec?: boolean } = {}): ReleaseOption[] {
+/**
+ * 两端共用同一匹配规则；下载前预览可缺少编码，成品仍要求完整编码，已知差异始终保留。
+ * 芒果等目录不提供 HDR、帧率的平台，预览可放宽这两项（未知不当作 SDR 或常规帧率），仍只在唯一命中时采用。
+ */
+export type ReleaseMatchOptions = { allowMissingCodec?: boolean; allowMissingDynamicRange?: boolean; allowMissingFps?: boolean }
+export function matchingReleases(items: ReleaseOption[], name: string, options: ReleaseMatchOptions = {}): ReleaseOption[] {
   const expected = parseReleaseSpecs(name)
   if (!expected?.type || (!expected.codec && !options.allowMissingCodec)) return []
   return items.filter(row => {
     if (row.status === 'unpublished') return false
     const actual = parseReleaseSpecs(row.name)
     if (!actual?.codec || actual.height !== expected.height || actual.scan !== expected.scan || (expected.codec && actual.codec !== expected.codec)
-      || actual.platform !== expected.platform || actual.type !== expected.type || actual.extras !== expected.extras || actual.fps !== expected.fps
+      || actual.platform !== expected.platform || actual.type !== expected.type || actual.extras !== expected.extras
+      || (actual.fps !== expected.fps && !(options.allowMissingFps && expected.fps === undefined))
       || actual.group.toUpperCase() !== expected.group.toUpperCase() || (actual.audioVariant ?? '') !== (expected.audioVariant ?? '')) return false
     const resolution = /^(\d{3,4})[pi]$/i.exec(row.resolution.trim())
     if (resolution && Number(resolution[1]) !== expected.height) return false
     const range = normalizeRange(row.dynamicRange) ?? actual.range ?? 'SDR'
-    if (range !== (expected.range ?? 'SDR') || (actual.range && actual.range !== range && !(actual.rangeTag === 'HDR' && range === 'HLG'))) return false
+    if (actual.range && actual.range !== range && !(actual.rangeTag === 'HDR' && range === 'HLG')) return false
+    if (range !== (expected.range ?? 'SDR') && !(options.allowMissingDynamicRange && !expected.range)) return false
     return (!actual.audio || !expected.audio || actual.audio === expected.audio)
       && (!actual.channels || !expected.channels || actual.channels === expected.channels)
   })
