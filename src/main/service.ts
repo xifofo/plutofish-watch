@@ -132,7 +132,6 @@ export class WatchService {
 
   async add(raw: WatchInput): Promise<void> {
     if (this.fatalError) throw new Error(this.fatalError)
-    if (this.store.data.watches.length >= 100) throw new Error('最多支持 100 个目录任务，请移除已完成任务后再添加')
     const input = validateInput(raw, this.connection.view())
     const paths = await this.localPaths(input)
     if (input.selectedFiles) {

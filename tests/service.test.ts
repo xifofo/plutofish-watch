@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, writeFile, realpath, rm, rename } from 'node:fs/promise
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import { createServer } from 'node:http'
+import { randomUUID } from 'node:crypto'
 import { WatchStore } from '../src/main/store'
 
 mock.module('electron', () => ({ safeStorage: {
@@ -361,4 +362,28 @@ test('一次性任务完成且不再等待清理后释放文件，可重新上�
   expect(service.store.data.jobs.filter(j => j.watchId === second.id).map(j => j.path)).toEqual([file])
   // 新任务未完成时继续占用，不受旧任务释放影响。
   await expect(service.add(input)).rejects.toThrow('重叠')
+})
+
+test('目录任务数量不设上限，超过 100 个历史批次后仍可添加并在重启后保留', async () => {
+  const { service, root, temp } = await setup()
+  const history = join(temp, 'history'); await mkdir(history); await writeFile(join(history, 'Movie.2026.mkv'), 'history fixture')
+  await service.add({ ...root, title: '历史批次', path: history, mode: 'once' })
+  const finished = service.store.data.watches.at(-1)!
+  finished.batch!.completedAt = Date.now()
+  // 已完成的一次性批次只作为历史记录保留，不应再挤占新目录的名额。
+  for (let i = 0; i < 120; i++) service.store.data.watches.push({ ...structuredClone(finished), id: randomUUID() })
+  service.store.save()
+  const next = join(temp, 'next'); await mkdir(next); await writeFile(join(next, 'Show.S01E02.mp4'), 'next fixture')
+  await service.add({ ...root, title: '新目录', path: next, additionalPaths: [] })
+  expect(service.store.data.watches).toHaveLength(123)
+  expect(service.store.data.watches.at(-1)).toMatchObject({ title: '新目录', path: next })
+  const url = service.snapshot().connection.url
+  await service.close()
+  const restarted = new WatchService(join(temp, 'app'), () => {})
+  cleanup.push(() => restarted.close())
+  await restarted.connect({ url, key: 'offline-only' })
+  expect(restarted.store.data.watches).toHaveLength(123)
+  const more = join(temp, 'more'); await mkdir(more); await writeFile(join(more, 'Show.S01E03.mp4'), 'more fixture')
+  await restarted.add({ ...root, title: '再加目录', path: more, additionalPaths: [] })
+  expect(restarted.store.data.watches).toHaveLength(124)
 })
